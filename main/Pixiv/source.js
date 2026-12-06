@@ -463,8 +463,73 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.Pixiv = exports.PixivInterceptor = exports.PixivInfo = void 0;
 const types_1 = require("@paperback/types");
 const SERVER_URL = 'https://image.chiraitori.io.vn';
+const MAX_FILTER_SCAN_PAGES = 3;
+const HOME_RANKING_SECTIONS = [
+    { id: 'daily', title: 'Daily Ranking' },
+    { id: 'weekly', title: 'Weekly Ranking' },
+    { id: 'monthly', title: 'Monthly Ranking' },
+    { id: 'original', title: 'Original Works' },
+    { id: 'daily_r18', title: 'Daily R18' },
+    { id: 'weekly_r18', title: 'Weekly R18' },
+];
+const RANKING_MODE_TAGS = [
+    { id: 'mode:daily', label: 'Daily Ranking' },
+    { id: 'mode:weekly', label: 'Weekly Ranking' },
+    { id: 'mode:monthly', label: 'Monthly Ranking' },
+    { id: 'mode:rookie', label: 'Rookie Ranking' },
+    { id: 'mode:original', label: 'Original Ranking' },
+    { id: 'mode:male', label: 'Popular with Male' },
+    { id: 'mode:female', label: 'Popular with Female' },
+    { id: 'mode:daily_r18', label: 'Daily R18' },
+    { id: 'mode:weekly_r18', label: 'Weekly R18' },
+    { id: 'mode:daily_ai', label: 'Daily AI' },
+];
+const FILTER_TAGS = [
+    { id: 'filter:manga_only', label: 'Multi-page / Manga Only' },
+    { id: 'filter:safe', label: 'All Ages (Safe)' },
+    { id: 'filter:r18', label: 'R-18 Only' },
+];
+const POPULAR_SEARCH_TAGS = [
+    { id: '漫画', label: 'Manga (漫画)' },
+    { id: 'オリジナル', label: 'Original (オリジナル)' },
+    { id: 'R-18', label: 'R-18' },
+    { id: '百合', label: 'Yuri (百合)' },
+    { id: '4コマ', label: '4-Koma (4コマ)' },
+    { id: '創作', label: 'Original Creation (創作)' },
+    { id: '女の子', label: 'Girl (女の子)' },
+    { id: '1000users入り', label: '1000+ Bookmarks' },
+    { id: '10000users入り', label: '10000+ Bookmarks' },
+];
+const formatPageText = (pageCount) => {
+    return `${pageCount} page${pageCount === 1 ? '' : 's'}`;
+};
+const parseArtworkId = (input) => {
+    const trimmed = input.trim();
+    if (!trimmed)
+        return undefined;
+    const urlMatch = /(?:artworks\/|[?&]illust_id=)(\d+)/i.exec(trimmed);
+    if (urlMatch?.[1])
+        return urlMatch[1];
+    if (/^\d{5,}$/.test(trimmed))
+        return trimmed;
+    return undefined;
+};
+const cleanDescription = (rawHtml) => {
+    if (!rawHtml)
+        return '';
+    return rawHtml
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, '\'')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+};
 exports.PixivInfo = {
-    version: '1.0.2',
+    version: '1.0.3',
     name: 'Pixiv',
     icon: 'icon.png',
     author: 'image-api',
@@ -506,7 +571,59 @@ class Pixiv extends types_1.Source {
         return SERVER_URL;
     }
     async supportsTagExclusion() {
-        return false;
+        return true;
+    }
+    async supportsSearchOperators() {
+        return true;
+    }
+    async getSearchTags() {
+        return [
+            App.createTagSection({
+                id: 'modes',
+                label: 'Rankings & Browse',
+                tags: RANKING_MODE_TAGS.map(mode => App.createTag({
+                    id: mode.id,
+                    label: mode.label,
+                })),
+            }),
+            App.createTagSection({
+                id: 'filters',
+                label: 'Filters',
+                tags: FILTER_TAGS.map(filter => App.createTag({
+                    id: filter.id,
+                    label: filter.label,
+                })),
+            }),
+            App.createTagSection({
+                id: 'popular_tags',
+                label: 'Popular Tags',
+                tags: POPULAR_SEARCH_TAGS.map(tag => App.createTag({
+                    id: tag.id,
+                    label: tag.label,
+                })),
+            }),
+        ];
+    }
+    async getTags() {
+        return this.getSearchTags();
+    }
+    async fetchJson(url) {
+        const request = App.createRequest({
+            url,
+            method: 'GET'
+        });
+        const response = await this.requestManager.schedule(request, 1);
+        if (response.status >= 400) {
+            throw new Error(`Pixiv proxy returned HTTP ${response.status} for ${url}`);
+        }
+        const payload = JSON.parse(response.data ?? '{}');
+        if (payload.error) {
+            throw new Error(payload.message || 'Pixiv proxy returned an error');
+        }
+        if (payload.data === undefined) {
+            throw new Error('Pixiv proxy returned empty data');
+        }
+        return payload.data;
     }
     async fetchIllust(mangaId) {
         const cached = this.illustCache.get(mangaId);
@@ -514,129 +631,87 @@ class Pixiv extends types_1.Source {
             return cached.data;
         }
         const serverUrl = this.getServerUrl();
-        const request = App.createRequest({
-            url: `${serverUrl}/api/illust/${mangaId}`,
-            method: 'GET'
-        });
-        const response = await this.requestManager.schedule(request, 1);
-        const data = JSON.parse(response.data ?? '{}');
-        if (data.error) {
-            throw new Error(data.message);
+        const illust = await this.fetchJson(`${serverUrl}/api/illust/${mangaId}`);
+        this.illustCache.set(mangaId, { data: illust, timestamp: Date.now() });
+        return illust;
+    }
+    mapRankingItems(contents, mangaOnly) {
+        const serverUrl = this.getServerUrl();
+        const items = [];
+        for (const item of contents) {
+            const pageCount = Number.parseInt(String(item.illust_page_count ?? 1), 10) || 1;
+            const isManga = pageCount > 1 || String(item.illust_type ?? '') === '1';
+            if (mangaOnly && !isManga)
+                continue;
+            const pageText = formatPageText(pageCount);
+            items.push(App.createPartialSourceManga({
+                mangaId: String(item.illust_id),
+                title: item.title,
+                image: `${serverUrl}/api/image/?url=${encodeURIComponent(item.url)}`,
+                subtitle: [pageText, item.user_name].filter(Boolean).join(' • ')
+            }));
         }
-        this.illustCache.set(mangaId, { data: data.data, timestamp: Date.now() });
-        return data.data;
+        return items;
     }
     async getHomePageSections(sectionCallback) {
         const serverUrl = this.getServerUrl();
-        const sections = [
-            App.createHomeSection({
-                id: 'daily',
-                title: 'Daily Ranking',
-                containsMoreItems: true,
-                type: types_1.HomeSectionType.singleRowNormal
-            }),
-            App.createHomeSection({
-                id: 'weekly',
-                title: 'Weekly Ranking',
-                containsMoreItems: true,
-                type: types_1.HomeSectionType.singleRowNormal
-            }),
-            App.createHomeSection({
-                id: 'daily_r18',
-                title: 'Daily R18',
-                containsMoreItems: true,
-                type: types_1.HomeSectionType.singleRowNormal
-            }),
-        ];
-        for (const section of sections) {
-            sectionCallback(section);
-        }
-        for (const section of sections) {
+        const sections = HOME_RANKING_SECTIONS.map(definition => App.createHomeSection({
+            id: definition.id,
+            title: definition.title,
+            containsMoreItems: true,
+            type: types_1.HomeSectionType.singleRowNormal
+        }));
+        sections.forEach(sectionCallback);
+        await Promise.all(sections.map(async (section) => {
             try {
-                const request = App.createRequest({
-                    url: `${serverUrl}/api/ranking?mode=${section.id}`,
-                    method: 'GET'
-                });
-                const response = await this.requestManager.schedule(request, 1);
-                const data = JSON.parse(response.data ?? '{}');
-                if (data.error) {
-                    console.log(`Error: ${data.message}`);
-                    continue;
-                }
-                const items = [];
-                for (const item of data.data?.contents ?? []) {
-                    const pageCount = parseInt(item.illust_page_count) || 1;
-                    if (pageCount > 1 || item.illust_type === '1') {
-                        const pageText = `${pageCount} page${pageCount === 1 ? '' : 's'}`;
-                        items.push(App.createPartialSourceManga({
-                            mangaId: String(item.illust_id),
-                            title: item.title,
-                            image: `${serverUrl}/api/image/?url=${encodeURIComponent(item.url)}`,
-                            subtitle: [pageText, item.user_name].filter(Boolean).join(' • ')
-                        }));
-                    }
-                }
-                section.items = items;
+                const data = await this.fetchJson(`${serverUrl}/api/ranking?mode=${encodeURIComponent(section.id)}`);
+                section.items = this.mapRankingItems(data.contents ?? [], true);
                 sectionCallback(section);
             }
             catch (error) {
                 console.log(`Error loading section ${section.id}: ${error}`);
             }
-        }
+        }));
     }
     async getViewMoreItems(homepageSectionId, metadata) {
         const serverUrl = this.getServerUrl();
         const page = metadata?.page ?? 1;
-        const request = App.createRequest({
-            url: `${serverUrl}/api/ranking?mode=${homepageSectionId}&page=${page}`,
-            method: 'GET'
-        });
-        const response = await this.requestManager.schedule(request, 1);
-        const data = JSON.parse(response.data ?? '{}');
-        const items = [];
-        for (const item of data.data?.contents ?? []) {
-            const pageCount = parseInt(item.illust_page_count) || 1;
-            if (pageCount > 1 || item.illust_type === '1') {
-                const pageText = `${pageCount} page${pageCount === 1 ? '' : 's'}`;
-                items.push(App.createPartialSourceManga({
-                    mangaId: String(item.illust_id),
-                    title: item.title,
-                    image: `${serverUrl}/api/image/?url=${encodeURIComponent(item.url)}`,
-                    subtitle: [pageText, item.user_name].filter(Boolean).join(' • ')
-                }));
-            }
-        }
+        const data = await this.fetchJson(`${serverUrl}/api/ranking?mode=${encodeURIComponent(homepageSectionId)}&page=${page}`);
+        const contents = data.contents ?? [];
+        const items = this.mapRankingItems(contents, true);
         return App.createPagedResults({
             results: items,
-            metadata: { page: page + 1 }
+            metadata: contents.length > 0 ? { page: page + 1 } : undefined
         });
     }
     async getMangaDetails(mangaId) {
         const serverUrl = this.getServerUrl();
         const illust = await this.fetchIllust(mangaId);
         const tagsArray = illust.tags?.tags ?? [];
-        const tags = tagsArray.map((tag) => App.createTag({
+        const tags = tagsArray.map(tag => App.createTag({
             id: tag.tag,
             label: tag.tag
         }));
         const coverUrl = illust.urls?.regular || illust.urls?.small || illust.urls?.original || illust.urls?.thumb || '';
-        const pageCount = parseInt(illust.pageCount) || 1;
-        const pageText = `${pageCount} page${pageCount === 1 ? '' : 's'}`;
+        const pageCount = Number.parseInt(String(illust.pageCount ?? 1), 10) || 1;
+        const pageText = formatPageText(pageCount);
         const headerInfo = [pageText, illust.userName ? `By ${illust.userName}` : ''].filter(Boolean).join(' • ');
-        const desc = [headerInfo, illust.description].filter(Boolean).join('\n\n') || 'No description';
+        const cleanedDesc = cleanDescription(illust.description);
+        const desc = [headerInfo, cleanedDesc].filter(Boolean).join('\n\n') || 'No description';
         return App.createSourceManga({
             id: mangaId,
             mangaInfo: App.createMangaInfo({
-                titles: [illust.title],
+                titles: [illust.title || `Pixiv #${mangaId}`],
                 image: `${serverUrl}/api/image/?url=${encodeURIComponent(coverUrl)}`,
                 author: illust.userName,
                 artist: illust.userName,
-                desc: desc,
+                desc,
                 status: 'Completed',
+                hentai: Number(illust.xRestrict ?? 0) > 0,
                 tags: [App.createTagSection({
                         id: 'tags',
                         label: 'Tags',
-                        tags: tags
+                        tags
                     })]
             })
         });
@@ -647,10 +722,10 @@ class Pixiv extends types_1.Source {
         let title = 'Full Work';
         try {
             const illust = await this.fetchIllust(mangaId);
-            pageCount = parseInt(illust.pageCount) || 0;
+            pageCount = Number.parseInt(String(illust.pageCount ?? 0), 10) || 0;
             if (illust.createDate) {
                 const parsed = new Date(illust.createDate);
-                if (!isNaN(parsed.getTime())) {
+                if (!Number.isNaN(parsed.getTime())) {
                     time = parsed;
                 }
             }
@@ -661,7 +736,7 @@ class Pixiv extends types_1.Source {
         catch {
             // fallback gracefully
         }
-        const pageText = pageCount > 0 ? `${pageCount} page${pageCount === 1 ? '' : 's'}` : '';
+        const pageText = pageCount > 0 ? formatPageText(pageCount) : '';
         return [
             App.createChapter({
                 id: mangaId,
@@ -675,16 +750,8 @@ class Pixiv extends types_1.Source {
     }
     async getChapterDetails(mangaId, chapterId) {
         const serverUrl = this.getServerUrl();
-        const request = App.createRequest({
-            url: `${serverUrl}/api/illust/${chapterId}?pages=true`,
-            method: 'GET'
-        });
-        const response = await this.requestManager.schedule(request, 1);
-        const data = JSON.parse(response.data ?? '{}');
-        if (data.error) {
-            throw new Error(data.message);
-        }
-        const pagesList = Array.isArray(data.data) ? data.data : (data.data?.urls ? [data.data.urls] : []);
+        const data = await this.fetchJson(`${serverUrl}/api/illust/${chapterId}?pages=true`);
+        const pagesList = Array.isArray(data) ? data : (data?.urls ? [data.urls] : []);
         const pages = [];
         for (const page of pagesList) {
             const imageUrl = page.regular || page.small || page.original || page.thumb || '';
@@ -694,45 +761,118 @@ class Pixiv extends types_1.Source {
         }
         return App.createChapterDetails({
             id: chapterId,
-            mangaId: mangaId,
-            pages: pages
+            mangaId,
+            pages
         });
     }
     async getSearchResults(query, metadata) {
         const serverUrl = this.getServerUrl();
-        const page = metadata?.page ?? 1;
-        // Get search query from title or from included tags
-        let searchQuery = query.title ?? '';
-        if (!searchQuery && query.includedTags && query.includedTags.length > 0) {
-            searchQuery = query.includedTags[0]?.id ?? '';
+        let page = metadata?.page ?? 1;
+        const includedTags = query.includedTags ?? [];
+        const excludedTags = query.excludedTags ?? [];
+        let rankingMode = '';
+        let mangaOnly = false;
+        let safetyFilter;
+        const searchTerms = [];
+        const rawTitle = query.title?.trim() ?? '';
+        if (page === 1 && rawTitle) {
+            const directArtworkId = parseArtworkId(rawTitle);
+            if (directArtworkId) {
+                try {
+                    const illust = await this.fetchIllust(directArtworkId);
+                    const coverUrl = illust.urls?.regular || illust.urls?.small || illust.urls?.original || illust.urls?.thumb || '';
+                    const pageCount = Number.parseInt(String(illust.pageCount ?? 1), 10) || 1;
+                    return App.createPagedResults({
+                        results: [App.createPartialSourceManga({
+                                mangaId: String(illust.id ?? directArtworkId),
+                                title: illust.title || `Pixiv #${directArtworkId}`,
+                                image: `${serverUrl}/api/image/?url=${encodeURIComponent(coverUrl)}`,
+                                subtitle: [formatPageText(pageCount), illust.userName].filter(Boolean).join(' • ')
+                            })],
+                    });
+                }
+                catch {
+                    // If direct ID lookup fails, fall through to keyword search
+                }
+            }
         }
-        if (!searchQuery) {
-            return App.createPagedResults({ results: [] });
+        if (rawTitle) {
+            searchTerms.push(rawTitle);
         }
-        const request = App.createRequest({
-            url: `${serverUrl}/api/search?keyword=${encodeURIComponent(searchQuery)}&page=${page}`,
-            method: 'GET'
-        });
-        const response = await this.requestManager.schedule(request, 1);
-        const data = JSON.parse(response.data ?? '{}');
+        for (const tag of includedTags) {
+            if (tag.id.startsWith('mode:')) {
+                rankingMode = tag.id.slice('mode:'.length);
+            }
+            else if (tag.id === 'filter:manga_only') {
+                mangaOnly = true;
+            }
+            else if (tag.id === 'filter:safe') {
+                safetyFilter = 'safe';
+            }
+            else if (tag.id === 'filter:r18') {
+                safetyFilter = 'r18';
+            }
+            else if (tag.id.trim()) {
+                searchTerms.push(tag.id.trim());
+            }
+        }
+        for (const tag of excludedTags) {
+            if (tag.id === 'filter:r18') {
+                safetyFilter = 'safe';
+            }
+            else if (tag.id === 'filter:safe') {
+                safetyFilter = 'r18';
+            }
+            else if (!tag.id.startsWith('mode:') && !tag.id.startsWith('filter:') && tag.id.trim()) {
+                searchTerms.push(`-${tag.id.trim()}`);
+            }
+        }
+        const searchKeyword = searchTerms.join(' ').trim();
+        // If no keyword/tags are provided, or a ranking mode is selected without a keyword,
+        // browse the corresponding Pixiv ranking so the finder always shows results.
+        if (!searchKeyword) {
+            const mode = rankingMode || 'daily';
+            const data = await this.fetchJson(`${serverUrl}/api/ranking?mode=${encodeURIComponent(mode)}&page=${page}`);
+            const contents = data.contents ?? [];
+            const items = this.mapRankingItems(contents, mangaOnly);
+            return App.createPagedResults({
+                results: items,
+                metadata: contents.length > 0 ? { page: page + 1 } : undefined
+            });
+        }
         const items = [];
-        for (const item of data.data?.illusts ?? []) {
-            const pageCount = parseInt(item.pageCount) || 1;
-            const pageText = `${pageCount} page${pageCount === 1 ? '' : 's'}`;
-            items.push(App.createPartialSourceManga({
-                mangaId: item.id,
-                title: item.title,
-                image: `${serverUrl}/api/image/?url=${encodeURIComponent(item.url || '')}`,
-                subtitle: [pageText, item.userName].filter(Boolean).join(' • ')
-            }));
+        let hasMore = false;
+        for (let attempt = 0; attempt < MAX_FILTER_SCAN_PAGES; attempt++) {
+            const data = await this.fetchJson(`${serverUrl}/api/search?keyword=${encodeURIComponent(searchKeyword)}&page=${page}`);
+            const rawIllusts = data.illusts ?? [];
+            hasMore = rawIllusts.length > 0;
+            for (const item of rawIllusts) {
+                const pageCount = Number.parseInt(String(item.pageCount ?? 1), 10) || 1;
+                const isManga = pageCount > 1 || String(item.illustType ?? '') === '1';
+                if (mangaOnly && !isManga)
+                    continue;
+                const xRestrict = Number(item.xRestrict ?? 0);
+                if (safetyFilter === 'safe' && xRestrict > 0)
+                    continue;
+                if (safetyFilter === 'r18' && xRestrict === 0)
+                    continue;
+                const pageText = formatPageText(pageCount);
+                items.push(App.createPartialSourceManga({
+                    mangaId: String(item.id),
+                    title: item.title,
+                    image: `${serverUrl}/api/image/?url=${encodeURIComponent(item.url || '')}`,
+                    subtitle: [pageText, item.userName].filter(Boolean).join(' • ')
+                }));
+            }
+            if (items.length > 0 || !hasMore) {
+                break;
+            }
+            page += 1;
         }
         return App.createPagedResults({
             results: items,
-            metadata: { page: page + 1 }
+            metadata: hasMore ? { page: page + 1 } : undefined
         });
-    }
-    async getTags() {
-        return [];
     }
 }
 exports.Pixiv = Pixiv;
