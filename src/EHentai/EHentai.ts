@@ -152,7 +152,7 @@ class EHentaiInterceptor implements SourceInterceptor {
 }
 
 export const EHentaiInfo: SourceInfo = {
-    version: '1.0.5',
+    version: '1.0.6',
     name: 'E-Hentai',
     icon: 'icon.png',
     author: 'chiraitori',
@@ -262,9 +262,10 @@ export class EHentai extends Source {
             titles.push(gallery.japaneseTitle)
         }
 
+        const pageText = gallery.pageCount > 0 ? `${gallery.pageCount} page${gallery.pageCount === 1 ? '' : 's'}` : ''
         const details = [
             gallery.category,
-            gallery.pageCount > 0 ? `${gallery.pageCount} pages` : '',
+            pageText,
             gallery.uploader ? `Uploaded by ${gallery.uploader}` : '',
         ].filter(Boolean).join(' • ')
 
@@ -286,9 +287,11 @@ export class EHentai extends Source {
 
     override async getChapters(mangaId: string): Promise<Chapter[]> {
         const gallery = await this.getGalleryPageData(mangaId)
+        const pageText = gallery.pageCount > 0 ? `${gallery.pageCount} page${gallery.pageCount === 1 ? '' : 's'}` : ''
         return [App.createChapter({
             id: String(Math.max(1, gallery.pageCount)),
-            name: gallery.title,
+            name: pageText ? `${gallery.title} [${pageText}]` : gallery.title,
+            group: pageText || undefined,
             chapNum: 1,
             langCode: gallery.language,
             time: gallery.posted,
@@ -426,7 +429,15 @@ export class EHentai extends Source {
             const image = normalizeUrl(imageElement.attr('data-src') ?? imageElement.attr('src') ?? '')
             const title = $('.gl4t', item).first().text().trim() || imageElement.attr('alt') || 'Untitled Gallery'
             const category = $('.gl5t div.cs', item).first().text().trim()
-            const pageText = $('.gl5t div', item).filter((_, el) => $(el).text().includes('page')).first().text().trim()
+            let pageText = ''
+            $('.gl5t div', item).each((_divIndex, el) => {
+                if (pageText) return
+                const wrappedEl: any = el as any
+                const text = (typeof wrappedEl.text === 'function' ? wrappedEl.text() : $(el).text()).trim()
+                if (/^\d+\s+pages?$/i.test(text)) {
+                    pageText = text
+                }
+            })
             const uploader = $('.gl5t a[href*="/uploader/"]', item).first().text().trim()
 
             results.push(App.createPartialSourceManga({
@@ -455,7 +466,17 @@ export class EHentai extends Source {
                 const imageElement = $('div.glthumb img, td.gl1e img, td.gl1c img, img', row).first()
                 const image = normalizeUrl(imageElement.attr('data-src') ?? imageElement.attr('src') ?? '')
                 const category = $('td.glcat div, td.gl1e div.cs, div.cs', row).first().text().trim()
-                const pageText = $('td.gl4c div, td.gl2e div, td.gl4m div', row).last().text().trim()
+                let pageText = ''
+                $('td.gl4c div, td.gl2e div, td.gl4m div', row).each((_divIndex, el) => {
+                    const wrappedEl: any = el as any
+                    const text = (typeof wrappedEl.text === 'function' ? wrappedEl.text() : $(el).text()).trim()
+                    if (/^\d+\s+pages?$/i.test(text)) {
+                        pageText = text
+                    }
+                })
+                if (!pageText) {
+                    pageText = $('td.gl4c div, td.gl2e div, td.gl4m div', row).last().text().trim()
+                }
                 const uploader = $('td.gl4c a, td.gl2e a, td.gl5m a, a[href*="/uploader/"]', row).first().text().trim()
                 const title = $('.glink', row).first().text().trim() || imageElement.attr('alt') || link.text().trim() || 'Untitled Gallery'
 
