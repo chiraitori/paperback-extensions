@@ -503,6 +503,9 @@ const POPULAR_SEARCH_TAGS = [
 const formatPageText = (pageCount) => {
     return `${pageCount} page${pageCount === 1 ? '' : 's'}`;
 };
+const encodeSearchKeyword = (keyword) => {
+    return encodeURIComponent(keyword.trim().replace(/\s+/g, '%20'));
+};
 const parseArtworkId = (input) => {
     const trimmed = input.trim();
     if (!trimmed)
@@ -529,7 +532,7 @@ const cleanDescription = (rawHtml) => {
         .trim();
 };
 exports.PixivInfo = {
-    version: '1.0.3',
+    version: '1.0.4',
     name: 'Pixiv',
     icon: 'icon.png',
     author: 'image-api',
@@ -827,11 +830,14 @@ class Pixiv extends types_1.Source {
                 searchTerms.push(`-${tag.id.trim()}`);
             }
         }
+        if (safetyFilter === 'r18' && searchTerms.length > 0 && !searchTerms.some(term => term.toUpperCase() === 'R-18')) {
+            searchTerms.push('R-18');
+        }
         const searchKeyword = searchTerms.join(' ').trim();
         // If no keyword/tags are provided, or a ranking mode is selected without a keyword,
         // browse the corresponding Pixiv ranking so the finder always shows results.
         if (!searchKeyword) {
-            const mode = rankingMode || 'daily';
+            const mode = rankingMode || (safetyFilter === 'r18' ? 'daily_r18' : 'daily');
             const data = await this.fetchJson(`${serverUrl}/api/ranking?mode=${encodeURIComponent(mode)}&page=${page}`);
             const contents = data.contents ?? [];
             const items = this.mapRankingItems(contents, mangaOnly);
@@ -842,19 +848,22 @@ class Pixiv extends types_1.Source {
         }
         const items = [];
         let hasMore = false;
+        const encodedKeyword = encodeSearchKeyword(searchKeyword);
         for (let attempt = 0; attempt < MAX_FILTER_SCAN_PAGES; attempt++) {
-            const data = await this.fetchJson(`${serverUrl}/api/search?keyword=${encodeURIComponent(searchKeyword)}&page=${page}`);
+            const data = await this.fetchJson(`${serverUrl}/api/search?keyword=${encodedKeyword}&page=${page}`);
             const rawIllusts = data.illusts ?? [];
-            hasMore = rawIllusts.length > 0;
+            const total = typeof data.total === 'number' ? data.total : undefined;
+            hasMore = rawIllusts.length > 0 && (total === undefined || total <= 0 || page * 60 < total);
             for (const item of rawIllusts) {
                 const pageCount = Number.parseInt(String(item.pageCount ?? 1), 10) || 1;
                 const isManga = pageCount > 1 || String(item.illustType ?? '') === '1';
                 if (mangaOnly && !isManga)
                     continue;
-                const xRestrict = Number(item.xRestrict ?? 0);
-                if (safetyFilter === 'safe' && xRestrict > 0)
+                const isR18 = Number(item.xRestrict ?? 0) > 0
+                    || (item.tags ?? []).some(tag => tag.toUpperCase() === 'R-18');
+                if (safetyFilter === 'safe' && isR18)
                     continue;
-                if (safetyFilter === 'r18' && xRestrict === 0)
+                if (safetyFilter === 'r18' && !isR18)
                     continue;
                 const pageText = formatPageText(pageCount);
                 items.push(App.createPartialSourceManga({
