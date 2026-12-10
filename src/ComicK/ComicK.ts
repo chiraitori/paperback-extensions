@@ -3,6 +3,7 @@ import {
     Chapter,
     ChapterDetails,
     ContentRating,
+    DUISection,
     HomeSection,
     HomeSectionType,
     PagedResults,
@@ -22,9 +23,34 @@ import {
 const COMICK_BASE_URL = 'https://comick.dev'
 const COMICK_API_URL = 'https://api.comick.dev'
 const COMICK_IMG_URL = 'https://meo.comick.pictures'
+const KEY_LANGUAGES = 'comick_languages'
 
 const DEFAULT_USER_AGENT =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+const LANGUAGE_LABELS: Record<string, string> = {
+    all: 'All Languages',
+    en: 'English',
+    vi: 'Tiếng Việt (Vietnamese)',
+    ja: '日本語 (Japanese)',
+    ko: '한국어 (Korean)',
+    zh: '中文 (Chinese Simplified)',
+    'zh-hk': '繁體中文 (Chinese Traditional)',
+    es: 'Español (Spanish)',
+    'es-419': 'Español (Latin America)',
+    'pt-br': 'Português (Brazil)',
+    fr: 'Français (French)',
+    de: 'Deutsch (German)',
+    id: 'Bahasa Indonesia',
+    th: 'ไทย (Thai)',
+    ru: 'Русский (Russian)',
+    it: 'Italiano (Italian)',
+    pl: 'Polski (Polish)',
+    tr: 'Türkçe (Turkish)',
+    ar: 'العربية (Arabic)',
+}
+
+const LANGUAGE_OPTIONS = Object.keys(LANGUAGE_LABELS)
 
 const HOME_SECTIONS: Array<{ id: string, title: string, sort: string }> = [
     { id: 'popular', title: 'Popular', sort: 'follow' },
@@ -91,10 +117,18 @@ interface ComicKChaptersResponse {
     total?: number
 }
 
+interface ComicKImageItem {
+    url?: string
+    b2key?: string
+}
+
 interface ComicKChapterDetailResponse {
     chapter?: {
-        md_images?: Array<{ b2key?: string }>
+        images?: ComicKImageItem[]
+        md_images?: ComicKImageItem[]
     }
+    images?: ComicKImageItem[]
+    md_images?: ComicKImageItem[]
 }
 
 const stripHtml = (value: string): string => {
@@ -133,7 +167,7 @@ class ComicKInterceptor implements SourceInterceptor {
 }
 
 export const ComicKInfo: SourceInfo = {
-    version: '1.0.0',
+    version: '1.0.1',
     name: 'ComicK',
     icon: 'icon.png',
     author: 'chiraitori',
@@ -147,15 +181,45 @@ export const ComicKInfo: SourceInfo = {
     ],
     intents: SourceIntents.MANGA_CHAPTERS
         | SourceIntents.HOMEPAGE_SECTIONS
-        | SourceIntents.CLOUDFLARE_BYPASS_REQUIRED,
+        | SourceIntents.CLOUDFLARE_BYPASS_REQUIRED
+        | SourceIntents.SETTINGS_UI,
 }
 
 export class ComicK extends Source {
+    stateManager = App.createSourceStateManager()
+
     override readonly requestManager = App.createRequestManager({
         requestsPerSecond: 6,
         requestTimeout: 30000,
         interceptor: new ComicKInterceptor(),
     })
+
+    override async getSourceMenu(): Promise<DUISection> {
+        return App.createDUISection({
+            id: 'comick_settings',
+            header: 'ComicK Settings',
+            footer: 'Choose which chapter languages to display. Select "All Languages" to show all.',
+            isHidden: false,
+            rows: async () => [
+                App.createDUISelect({
+                    id: KEY_LANGUAGES,
+                    label: 'Chapter Languages',
+                    options: LANGUAGE_OPTIONS,
+                    allowsMultiselect: true,
+                    value: App.createDUIBinding({
+                        get: async () => await this.getSelectedLanguages(),
+                        set: async (newValue) => {
+                            const selected = Array.isArray(newValue)
+                                ? newValue.map(item => String(item)).filter(Boolean)
+                                : []
+                            await this.stateManager.store(KEY_LANGUAGES, selected.length > 0 ? selected : ['en'])
+                        },
+                    }),
+                    labelResolver: async (option) => LANGUAGE_LABELS[option] ?? option,
+                }),
+            ],
+        })
+    }
 
     override async getCloudflareBypassRequestAsync(): Promise<Request> {
         return App.createRequest({
@@ -269,6 +333,11 @@ export class ComicK extends Source {
             throw new Error(`Missing ComicK hid for ${mangaId}`)
         }
 
+        const selectedLangs = await this.getSelectedLanguages()
+        const langParam = selectedLangs.includes('all') || selectedLangs.length === 0
+            ? ''
+            : `&lang=${encodeURIComponent(selectedLangs.join(','))}`
+
         const chapters: Chapter[] = []
         let page = 1
         const limit = 100
@@ -276,7 +345,7 @@ export class ComicK extends Source {
 
         while (chapters.length < total && page <= 20) {
             const res = await this.fetchJson<ComicKChaptersResponse>(
-                `${COMICK_API_URL}/comic/${encodeURIComponent(hid)}/chapters?lang=en&limit=${limit}&page=${page}`,
+                `${COMICK_API_URL}/comic/${encodeURIComponent(hid)}/chapters?limit=${limit}&page=${page}${langParam}`,
             )
             const list = res.chapters ?? []
             total = res.total ?? 0
@@ -307,16 +376,36 @@ export class ComicK extends Source {
         const res = await this.fetchJson<ComicKChapterDetailResponse>(
             `${COMICK_API_URL}/chapter/${encodeURIComponent(chapterId)}?tachiyomi=true`,
         )
-        const pages = (res.chapter?.md_images ?? [])
-            .map(img => img.b2key)
-            .filter((key): key is string => Boolean(key))
-            .map(key => `${COMICK_IMG_URL}/${key}`)
+
+        const rawImages = [
+            ...(res.chapter?.images ?? []),
+            ...(res.chapter?.md_images ?? []),
+            ...(res.images ?? []),
+            ...(res.md_images ?? []),
+        ]
+
+        const pages: string[] = []
+        for (const img of rawImages) {
+            if (img.url) {
+                pages.push(img.url)
+            } else if (img.b2key) {
+                pages.push(`${COMICK_IMG_URL}/${img.b2key}`)
+            }
+        }
 
         return App.createChapterDetails({
             id: chapterId,
             mangaId,
             pages,
         })
+    }
+
+    private async getSelectedLanguages(): Promise<string[]> {
+        const stored = await this.stateManager.retrieve(KEY_LANGUAGES)
+        if (Array.isArray(stored) && stored.length > 0) {
+            return stored.map(item => String(item)).filter(Boolean)
+        }
+        return ['en']
     }
 
     private async fetchJson<T>(url: string): Promise<T> {
