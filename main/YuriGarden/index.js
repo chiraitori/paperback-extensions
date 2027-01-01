@@ -464,13 +464,13 @@ exports.YuriGarden = exports.YuriGardenInterceptor = exports.YuriGardenInfo = vo
 const types_1 = require("@paperback/types");
 const YuriGardenCrypto_1 = require("./YuriGardenCrypto");
 const SITE_URL = 'https://yurigarden.moe';
-const API_URL = 'https://api.yurigarden.moe';
-const CDN_URL = 'https://cdn.yurigarden.moe/storage/v1/object/public/yuri-garden-store/';
+const API_URL = 'https://apis.yurigarden.moe';
+const CDN_URL = 'https://img.yurigarden.moe/yuri-garden/';
+const LEGACY_CDN_URL = 'https://cdn.yurigarden.moe/storage/v1/object/public/yuri-garden-store/';
 const APP_ORIGIN = 'https://yurigarden.com';
 const FIREBASE_API_KEY = 'AIzaSyCB2wwL5MiTQMxXboaIDYQLw97APor_B0U';
 const PAGE_LIMIT = 24;
 const TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
-const MANGA_TOKEN_TTL_CAP_MS = 30 * 60 * 1000;
 const DEFAULT_PROXY_URL = 'https://ctx.haimiya.tech';
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const KEY_EMAIL = 'yg_email';
@@ -485,6 +485,19 @@ const KEY_ON_DEVICE_DESCRAMBLE = 'yg_on_device_descramble';
 const STRIP_COUNT = 10;
 const STRIP_GAP = 4;
 const MAX_PENDING_SCRAMBLE_KEYS = 2000;
+const unwrapEnvelope = (raw) => {
+    if (raw && typeof raw === 'object' && 'data' in raw && ('statusCode' in raw || 'message' in raw)) {
+        return raw.data;
+    }
+    return raw;
+};
+const isGifUrl = (url) => /\.gif(?:$|[?#])/i.test(url);
+const toProxyCdnUrl = (cdnUrl, proxyUrl) => {
+    if (cdnUrl.startsWith(CDN_URL) && proxyUrl.replace(/\/+$/, '') === DEFAULT_PROXY_URL) {
+        return `${LEGACY_CDN_URL}${cdnUrl.slice(CDN_URL.length)}`;
+    }
+    return cdnUrl;
+};
 const resolveMediaUrl = (path) => {
     if (!path)
         return '';
@@ -579,7 +592,7 @@ const descrambleWithPBCanvas = (rawData, rawKey) => {
     return canvas.encode('jpeg');
 };
 exports.YuriGardenInfo = {
-    version: '1.0.2',
+    version: '1.0.3',
     name: 'YuriGarden',
     icon: 'icon.png',
     author: 'chiraitori',
@@ -628,6 +641,7 @@ class YuriGardenInterceptor {
         };
         const isYuriDomain = request.url.startsWith(SITE_URL) ||
             request.url.startsWith(API_URL) ||
+            request.url.startsWith('https://img.yurigarden.moe') ||
             request.url.startsWith('https://cdn.yurigarden.moe');
         if (isYuriDomain) {
             headers['User-Agent'] = headers['User-Agent'] ?? DEFAULT_USER_AGENT;
@@ -645,7 +659,7 @@ class YuriGardenInterceptor {
         const rawUrl = response.request?.url ?? '';
         const parsed = extractAndStripYgKey(rawUrl);
         const scrambleKey = parsed.key ?? this.pendingKeys.get(parsed.cleanUrl);
-        if (!scrambleKey || response.status >= 400 || !response.rawData) {
+        if (!scrambleKey || isGifUrl(parsed.cleanUrl) || response.status >= 400 || !response.rawData) {
             return response;
         }
         if (supportsOnDeviceCanvas()) {
@@ -664,8 +678,9 @@ class YuriGardenInterceptor {
             try {
                 const proxyUrl = await this.deps.getProxyUrl();
                 if (proxyUrl) {
+                    const proxyTarget = toProxyCdnUrl(parsed.cleanUrl, proxyUrl);
                     const fallbackReq = App.createRequest({
-                        url: `${proxyUrl}/unscramble?url=${encodeURIComponent(parsed.cleanUrl)}&key=${encodeURIComponent(scrambleKey)}`,
+                        url: `${proxyUrl}/unscramble?url=${encodeURIComponent(proxyTarget)}&key=${encodeURIComponent(scrambleKey)}`,
                         method: 'GET',
                     });
                     const fallbackRes = await this.deps.fallbackRequestManager.schedule(fallbackReq, 1);
@@ -743,9 +758,11 @@ class YuriGarden extends types_1.Source {
             }),
         });
         const response = await this.requestManager.schedule(request, 1);
-        const parsed = JSON.parse(response.data ?? '{}');
-        if (!parsed.accessToken) {
-            throw new Error(parsed.message ?? 'Failed to exchange YuriGarden access token');
+        const rawJson = JSON.parse(response.data ?? '{}');
+        const parsed = unwrapEnvelope(rawJson);
+        if (!parsed?.accessToken) {
+            const errMsg = rawJson.message ?? parsed?.message;
+            throw new Error(errMsg ?? 'Failed to exchange YuriGarden access token');
         }
         const expiresAt = Date.now() + Math.max(expiresInSec, 60) * 1000;
         await this.stateManager.keychain.store(KEY_ACCESS_TOKEN, parsed.accessToken);
@@ -852,39 +869,13 @@ class YuriGarden extends types_1.Source {
         if (response.status >= 400) {
             throw new Error(`YuriGarden API error (${response.status}) on ${path}`);
         }
-        return JSON.parse(response.data ?? '{}');
-    }
-    async getMangaToken(comicId, chapterId, forceRefresh = false) {
-        if (!forceRefresh && this.mangaTokenCache && Date.now() < this.mangaTokenCache.expiresAtMs - TOKEN_REFRESH_MARGIN_MS) {
-            return this.mangaTokenCache.token;
-        }
-        const request = App.createRequest({
-            url: `${SITE_URL}/comic/${comicId}/${chapterId}`,
-            method: 'GET',
-        });
-        const response = await this.requestManager.schedule(request, 1);
-        const html = response.data ?? '';
-        const match = /mangaToken\s*:(?:\s*\$R\[\d+\]\s*=)?\s*\{[^}]*token\s*:\s*["']([^"']+)["'](?:[^}]*expiresAt\s*:\s*["']([^"']+)["'])?/i.exec(html);
-        const token = match?.[1];
-        if (!token) {
-            throw new Error('Failed to extract chapter decryption token from YuriGarden');
-        }
-        const parsedExpiry = match?.[2] ? Date.parse(match[2]) : NaN;
-        const defaultExpiry = Date.now() + 10 * 60 * 1000;
-        const expiresAtMs = !isNaN(parsedExpiry) && parsedExpiry > Date.now()
-            ? Math.min(parsedExpiry, Date.now() + MANGA_TOKEN_TTL_CAP_MS)
-            : defaultExpiry;
-        this.mangaTokenCache = {
-            token,
-            expiresAtMs,
-        };
-        return token;
+        return unwrapEnvelope(JSON.parse(response.data ?? '{}'));
     }
     mapComicSummary(comic) {
         return App.createPartialSourceManga({
             mangaId: String(comic.id),
             title: comic.title,
-            image: resolveMediaUrl(comic.thumbnail),
+            image: resolveMediaUrl(comic.thumbnail ?? comic.image),
             subtitle: comic.r18 ? '18+' : undefined,
         });
     }
@@ -1043,11 +1034,11 @@ class YuriGarden extends types_1.Source {
     }
     async getSearchTags() {
         const request = App.createRequest({
-            url: `${API_URL}/resources/systems_vi.json`,
+            url: `${API_URL}/api/system/config?lang=vi`,
             method: 'GET',
         });
         const response = await this.requestManager.schedule(request, 1);
-        const data = JSON.parse(response.data ?? '{}');
+        const data = unwrapEnvelope(JSON.parse(response.data ?? '{}'));
         const tags = Object.values(data.genres ?? {})
             .map((genre) => App.createTag({
             id: genre.slug,
@@ -1145,41 +1136,31 @@ class YuriGarden extends types_1.Source {
             });
         });
     }
-    decryptChapterPayload(payload, mangaToken) {
-        if (!payload.encrypted) {
-            return payload;
-        }
-        if (typeof payload.data !== 'string' || !payload.data) {
-            return null;
-        }
-        try {
-            const jsonText = (0, YuriGardenCrypto_1.decryptOpenSslAes)(payload.data, mangaToken);
-            return JSON.parse(jsonText);
-        }
-        catch {
-            return null;
-        }
-    }
     async getChapterDetails(mangaId, chapterId) {
-        const rawPayload = await this.apiGet(`/api/chapters/pages/${chapterId}`);
-        let resolved = null;
+        const keyPair = (0, YuriGardenCrypto_1.generateEphemeralP256KeyPair)();
+        const rawPayload = await this.apiGet(`/api/chapters/pages/${chapterId}`, { 'x-client-pub': keyPair.clientPub });
+        let resolved;
         if (!rawPayload.encrypted) {
             resolved = rawPayload;
         }
-        else {
-            let mangaToken = await this.getMangaToken(mangaId, chapterId, false);
-            resolved = this.decryptChapterPayload(rawPayload, mangaToken);
-            if (!resolved) {
-                const fallbackPayload = await this.apiGet(`/api/chapters/pages/${chapterId}`, { 'x-chapter-key-fallback': 'previous' });
-                resolved = this.decryptChapterPayload(fallbackPayload, mangaToken);
-            }
-            if (!resolved) {
-                mangaToken = await this.getMangaToken(mangaId, chapterId, true);
-                resolved = this.decryptChapterPayload(rawPayload, mangaToken);
-            }
+        else if (rawPayload.v === 1 &&
+            typeof rawPayload.serverPub === 'string' &&
+            typeof rawPayload.salt === 'string' &&
+            typeof rawPayload.iv === 'string' &&
+            typeof rawPayload.data === 'string') {
+            const encryptedPayload = {
+                encrypted: true,
+                v: 1,
+                serverPub: rawPayload.serverPub,
+                salt: rawPayload.salt,
+                iv: rawPayload.iv,
+                data: rawPayload.data,
+            };
+            const jsonText = (0, YuriGardenCrypto_1.decryptChapterPayloadV1)(encryptedPayload, chapterId, keyPair);
+            resolved = JSON.parse(jsonText);
         }
-        if (!resolved) {
-            throw new Error('Failed to decrypt YuriGarden chapter pages');
+        else {
+            throw new Error('Unsupported encrypted YuriGarden chapter payload');
         }
         if (resolved.isLocked && (!resolved.pages || resolved.pages.length === 0)) {
             throw new Error('This chapter requires a password on YuriGarden');
@@ -1193,14 +1174,15 @@ class YuriGarden extends types_1.Source {
             if (!cdnUrl) {
                 continue;
             }
-            if (page.key) {
+            if (page.key && !isGifUrl(cdnUrl)) {
                 // Validate key early so malformed keys fail fast
                 (0, YuriGardenCrypto_1.decodeScrambleKey)(page.key);
                 if (useOnDevice) {
                     pages.push(appendQueryParam(cdnUrl, 'yg_key', page.key));
                 }
                 else if (proxyUrl) {
-                    pages.push(`${proxyUrl}/unscramble?url=${encodeURIComponent(cdnUrl)}&key=${encodeURIComponent(page.key)}`);
+                    const proxyTarget = toProxyCdnUrl(cdnUrl, proxyUrl);
+                    pages.push(`${proxyUrl}/unscramble?url=${encodeURIComponent(proxyTarget)}&key=${encodeURIComponent(page.key)}`);
                 }
                 else {
                     pages.push(cdnUrl);
@@ -1222,9 +1204,10 @@ exports.YuriGarden = YuriGarden;
 },{"./YuriGardenCrypto":63,"@paperback/types":61}],63:[function(require,module,exports){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.splitStripHeights = exports.invertPermutation = exports.decodeScrambleKey = exports.decryptOpenSslAes = exports.aes256CbcDecrypt = exports.md5 = exports.utf8BytesToString = exports.base64ToBytes = void 0;
+exports.splitStripHeights = exports.invertPermutation = exports.decodeScrambleKey = exports.decryptChapterPayloadV1 = exports.generateEphemeralP256KeyPair = exports.sha256 = exports.utf8BytesToString = exports.stringToUtf8Bytes = exports.base64UrlToBytes = exports.bytesToBase64Url = void 0;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const FACTORIALS = [1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800];
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const AES_SBOX = new Uint8Array([
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -1243,52 +1226,112 @@ const AES_SBOX = new Uint8Array([
     0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ]);
-const AES_INV_SBOX = new Uint8Array(256);
-for (let i = 0; i < 256; i++) {
-    AES_INV_SBOX[AES_SBOX[i] ?? 0] = i;
-}
 const AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
-const MD5_SHIFTS = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-const MD5_K = new Uint32Array(64);
-for (let i = 0; i < 64; i++) {
-    MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+// NIST P-256 (secp256r1) parameters
+const P256_P = BigInt('0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff');
+const P256_A = P256_P - BigInt(3);
+const P256_B = BigInt('0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b');
+const P256_N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
+const P256_GX = BigInt('0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296');
+const P256_GY = BigInt('0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5');
+const ZERO = BigInt(0);
+const ONE = BigInt(1);
+const TWO = BigInt(2);
+const THREE = BigInt(3);
+const FOUR = BigInt(4);
+const EIGHT = BigInt(8);
+const GCM_TAG_BYTES = 16;
+const GCM_IV_BYTES = 12;
+const HKDF_SALT_BYTES = 16;
+const UNCOMPRESSED_PUB_BYTES = 65;
+let prngCounter = 0;
+function bytesToBase64Url(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+        const b0 = bytes[i] ?? 0;
+        const hasB1 = i + 1 < bytes.length;
+        const hasB2 = i + 2 < bytes.length;
+        const b1 = hasB1 ? (bytes[i + 1] ?? 0) : 0;
+        const b2 = hasB2 ? (bytes[i + 2] ?? 0) : 0;
+        const triplet = (b0 << 16) | (b1 << 8) | b2;
+        out += BASE64_CHARS[(triplet >>> 18) & 0x3f] ?? '';
+        out += BASE64_CHARS[(triplet >>> 12) & 0x3f] ?? '';
+        if (hasB1)
+            out += BASE64_CHARS[(triplet >>> 6) & 0x3f] ?? '';
+        if (hasB2)
+            out += BASE64_CHARS[triplet & 0x3f] ?? '';
+    }
+    return out.replace(/\+/g, '-').replace(/\//g, '_');
 }
-function base64ToBytes(b64) {
-    const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
-    const len = clean.length;
-    if (len % 4 !== 0) {
-        throw new Error('Invalid base64 string');
+exports.bytesToBase64Url = bytesToBase64Url;
+function base64UrlToBytes(b64url) {
+    if (!b64url || !/^[A-Za-z0-9_-]+$/.test(b64url)) {
+        throw new Error('Invalid base64url encoding');
     }
-    let padding = 0;
-    if (len >= 2) {
-        if (clean[len - 1] === '=')
-            padding++;
-        if (clean[len - 2] === '=')
-            padding++;
+    const rem = b64url.length % 4;
+    if (rem === 1) {
+        throw new Error('Invalid base64url length');
     }
-    const out = new Uint8Array((len / 4) * 3 - padding);
-    const lookup = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const padLen = rem === 0 ? 0 : 4 - rem;
+    const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen);
+    const out = new Uint8Array((b64.length / 4) * 3 - padLen);
     let outIdx = 0;
-    for (let i = 0; i < len; i += 4) {
-        const c0 = lookup.indexOf(clean[i] ?? '');
-        const c1 = lookup.indexOf(clean[i + 1] ?? '');
-        const c2 = clean[i + 2] === '=' ? 0 : lookup.indexOf(clean[i + 2] ?? '');
-        const c3 = clean[i + 3] === '=' ? 0 : lookup.indexOf(clean[i + 3] ?? '');
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = BASE64_CHARS.indexOf(b64[i] ?? '');
+        const c1 = BASE64_CHARS.indexOf(b64[i + 1] ?? '');
+        const c2 = b64[i + 2] === '=' ? 0 : BASE64_CHARS.indexOf(b64[i + 2] ?? '');
+        const c3 = b64[i + 3] === '=' ? 0 : BASE64_CHARS.indexOf(b64[i + 3] ?? '');
         const triplet = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
         out[outIdx++] = (triplet >>> 16) & 0xff;
-        if (clean[i + 2] !== '=')
+        if (b64[i + 2] !== '=')
             out[outIdx++] = (triplet >>> 8) & 0xff;
-        if (clean[i + 3] !== '=')
+        if (b64[i + 3] !== '=')
             out[outIdx++] = triplet & 0xff;
     }
     return out;
 }
-exports.base64ToBytes = base64ToBytes;
+exports.base64UrlToBytes = base64UrlToBytes;
+function stringToUtf8Bytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+        let code = str.charCodeAt(i);
+        if (code < 0x80) {
+            out.push(code);
+        }
+        else if (code < 0x800) {
+            out.push(0xc0 | (code >>> 6), 0x80 | (code & 0x3f));
+        }
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+                i++;
+                out.push(0xf0 | (code >>> 18), 0x80 | ((code >>> 12) & 0x3f), 0x80 | ((code >>> 6) & 0x3f), 0x80 | (code & 0x3f));
+            }
+            else {
+                out.push(0xef, 0xbf, 0xbd);
+            }
+        }
+        else if (code >= 0xd800 && code <= 0xdfff) {
+            out.push(0xef, 0xbf, 0xbd);
+        }
+        else {
+            out.push(0xe0 | (code >>> 12), 0x80 | ((code >>> 6) & 0x3f), 0x80 | (code & 0x3f));
+        }
+    }
+    return new Uint8Array(out);
+}
+exports.stringToUtf8Bytes = stringToUtf8Bytes;
 function utf8BytesToString(bytes) {
     let result = '';
     let i = 0;
@@ -1318,87 +1361,268 @@ function utf8BytesToString(bytes) {
     return result;
 }
 exports.utf8BytesToString = utf8BytesToString;
-function rotl(x, n) {
-    return ((x << n) | (x >>> (32 - n))) >>> 0;
+function concatBytes(...chunks) {
+    let total = 0;
+    for (const c of chunks)
+        total += c.length;
+    const res = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+        res.set(c, offset);
+        offset += c.length;
+    }
+    return res;
 }
-function md5(data) {
+function rotr(x, n) {
+    return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+function sha256(data) {
     const bitLen = data.length * 8;
-    const paddedLen = (((data.length + 8) >>> 6) + 1) * 64;
+    const paddedLen = (((data.length + 9) + 63) >>> 6) * 64;
     const padded = new Uint8Array(paddedLen);
     padded.set(data);
     padded[data.length] = 0x80;
     const view = new DataView(padded.buffer);
-    view.setUint32(paddedLen - 8, bitLen >>> 0, true);
-    view.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
-    let a0 = 0x67452301;
-    let b0 = 0xefcdab89;
-    let c0 = 0x98badcfe;
-    let d0 = 0x10325476;
-    const m = new Uint32Array(16);
+    view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000) >>> 0, false);
+    view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+    let h0 = 0x6a09e667;
+    let h1 = 0xbb67ae85;
+    let h2 = 0x3c6ef372;
+    let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f;
+    let h5 = 0x9b05688c;
+    let h6 = 0x1f83d9ab;
+    let h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
     for (let offset = 0; offset < paddedLen; offset += 64) {
-        for (let j = 0; j < 16; j++) {
-            m[j] = view.getUint32(offset + j * 4, true);
+        for (let i = 0; i < 16; i++) {
+            w[i] = view.getUint32(offset + i * 4, false);
         }
-        let a = a0;
-        let b = b0;
-        let c = c0;
-        let d = d0;
+        for (let i = 16; i < 64; i++) {
+            const wi15 = w[i - 15] ?? 0;
+            const wi2 = w[i - 2] ?? 0;
+            const s0 = (rotr(wi15, 7) ^ rotr(wi15, 18) ^ (wi15 >>> 3)) >>> 0;
+            const s1 = (rotr(wi2, 17) ^ rotr(wi2, 19) ^ (wi2 >>> 10)) >>> 0;
+            w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
+        }
+        let a = h0;
+        let b = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let f = h5;
+        let g = h6;
+        let h = h7;
         for (let i = 0; i < 64; i++) {
-            let f;
-            let g;
-            if (i < 16) {
-                f = (b & c) | (~b & d);
-                g = i;
-            }
-            else if (i < 32) {
-                f = (d & b) | (~d & c);
-                g = (5 * i + 1) % 16;
-            }
-            else if (i < 48) {
-                f = b ^ c ^ d;
-                g = (3 * i + 5) % 16;
-            }
-            else {
-                f = c ^ (b | ~d);
-                g = (7 * i) % 16;
-            }
-            const kVal = MD5_K[i] ?? 0;
-            const mVal = m[g] ?? 0;
-            const shift = MD5_SHIFTS[i] ?? 0;
-            const temp = d;
+            const s1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+            const ch = ((e & f) ^ (~e & g)) >>> 0;
+            const temp1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) >>> 0;
+            const s0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+            const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+            const temp2 = (s0 + maj) >>> 0;
+            h = g;
+            g = f;
+            f = e;
+            e = (d + temp1) >>> 0;
             d = c;
             c = b;
-            b = (b + rotl((a + f + kVal + mVal) >>> 0, shift)) >>> 0;
-            a = temp;
+            b = a;
+            a = (temp1 + temp2) >>> 0;
         }
-        a0 = (a0 + a) >>> 0;
-        b0 = (b0 + b) >>> 0;
-        c0 = (c0 + c) >>> 0;
-        d0 = (d0 + d) >>> 0;
+        h0 = (h0 + a) >>> 0;
+        h1 = (h1 + b) >>> 0;
+        h2 = (h2 + c) >>> 0;
+        h3 = (h3 + d) >>> 0;
+        h4 = (h4 + e) >>> 0;
+        h5 = (h5 + f) >>> 0;
+        h6 = (h6 + g) >>> 0;
+        h7 = (h7 + h) >>> 0;
     }
-    const digest = new Uint8Array(16);
-    const outView = new DataView(digest.buffer);
-    outView.setUint32(0, a0, true);
-    outView.setUint32(4, b0, true);
-    outView.setUint32(8, c0, true);
-    outView.setUint32(12, d0, true);
+    const digest = new Uint8Array(32);
+    const out = new DataView(digest.buffer);
+    out.setUint32(0, h0, false);
+    out.setUint32(4, h1, false);
+    out.setUint32(8, h2, false);
+    out.setUint32(12, h3, false);
+    out.setUint32(16, h4, false);
+    out.setUint32(20, h5, false);
+    out.setUint32(24, h6, false);
+    out.setUint32(28, h7, false);
     return digest;
 }
-exports.md5 = md5;
+exports.sha256 = sha256;
+function hmacSha256(key, message) {
+    const blockSize = 64;
+    const keyBlock = new Uint8Array(blockSize);
+    if (key.length > blockSize) {
+        keyBlock.set(sha256(key));
+    }
+    else {
+        keyBlock.set(key);
+    }
+    const oPad = new Uint8Array(blockSize);
+    const iPad = new Uint8Array(blockSize);
+    for (let i = 0; i < blockSize; i++) {
+        const kb = keyBlock[i] ?? 0;
+        oPad[i] = kb ^ 0x5c;
+        iPad[i] = kb ^ 0x36;
+    }
+    const inner = sha256(concatBytes(iPad, message));
+    return sha256(concatBytes(oPad, inner));
+}
+function hkdfSha256(ikm, salt, info) {
+    const effectiveSalt = salt.length > 0 ? salt : new Uint8Array(32);
+    const prk = hmacSha256(effectiveSalt, ikm);
+    const okm = hmacSha256(prk, concatBytes(info, new Uint8Array([1])));
+    return okm;
+}
+function modP(value) {
+    const r = value % P256_P;
+    return r >= ZERO ? r : r + P256_P;
+}
+function modInvP(value) {
+    let a = modP(value);
+    if (a === ZERO) {
+        throw new Error('Cannot invert zero modulo P-256 prime');
+    }
+    let b = P256_P;
+    let x0 = ONE;
+    let x1 = ZERO;
+    while (b !== ZERO) {
+        const q = a / b;
+        const nextA = b;
+        b = a - q * b;
+        a = nextA;
+        const nextX = x0 - q * x1;
+        x0 = x1;
+        x1 = nextX;
+    }
+    return modP(x0);
+}
+function pointDouble(pt) {
+    if (pt.z === ZERO || pt.y === ZERO) {
+        return { x: ZERO, y: ONE, z: ZERO };
+    }
+    const y2 = modP(pt.y * pt.y);
+    const s = modP(FOUR * pt.x * y2);
+    const x2 = modP(pt.x * pt.x);
+    const z2 = modP(pt.z * pt.z);
+    const z4 = modP(z2 * z2);
+    const m = modP(THREE * x2 + P256_A * z4);
+    const nx = modP(m * m - TWO * s);
+    const y4 = modP(y2 * y2);
+    const ny = modP(m * (s - nx) - EIGHT * y4);
+    const nz = modP(TWO * pt.y * pt.z);
+    return { x: nx, y: ny, z: nz };
+}
+function pointAdd(p1, p2) {
+    if (p1.z === ZERO)
+        return p2;
+    if (p2.z === ZERO)
+        return p1;
+    const z1z1 = modP(p1.z * p1.z);
+    const z2z2 = modP(p2.z * p2.z);
+    const u1 = modP(p1.x * z2z2);
+    const u2 = modP(p2.x * z1z1);
+    const s1 = modP(p1.y * z2z2 * p2.z);
+    const s2 = modP(p2.y * z1z1 * p1.z);
+    if (u1 === u2) {
+        if (s1 !== s2) {
+            return { x: ZERO, y: ONE, z: ZERO };
+        }
+        return pointDouble(p1);
+    }
+    const h = modP(u2 - u1);
+    const hh = modP(h * h);
+    const hhh = modP(hh * h);
+    const r = modP(s2 - s1);
+    const v = modP(u1 * hh);
+    const nx = modP(r * r - hhh - TWO * v);
+    const ny = modP(r * (v - nx) - s1 * hhh);
+    const nz = modP(p1.z * p2.z * h);
+    return { x: nx, y: ny, z: nz };
+}
+function scalarMul(scalar, px, py) {
+    let acc = { x: ZERO, y: ONE, z: ZERO };
+    let addend = { x: px, y: py, z: ONE };
+    let k = scalar;
+    while (k > ZERO) {
+        if ((k & ONE) === ONE) {
+            acc = pointAdd(acc, addend);
+        }
+        addend = pointDouble(addend);
+        k >>= ONE;
+    }
+    if (acc.z === ZERO) {
+        throw new Error('ECDH result is point at infinity');
+    }
+    const zInv = modInvP(acc.z);
+    const zInv2 = modP(zInv * zInv);
+    const zInv3 = modP(zInv2 * zInv);
+    return {
+        x: modP(acc.x * zInv2),
+        y: modP(acc.y * zInv3),
+    };
+}
+function bytesToBigInt(bytes) {
+    let out = ZERO;
+    for (let i = 0; i < bytes.length; i++) {
+        out = (out << EIGHT) | BigInt(bytes[i] ?? 0);
+    }
+    return out;
+}
+function bigIntTo32Bytes(value) {
+    const out = new Uint8Array(32);
+    let rem = value;
+    for (let i = 31; i >= 0; i--) {
+        out[i] = Number(rem & BigInt(0xff));
+        rem >>= EIGHT;
+    }
+    return out;
+}
+function random32Bytes() {
+    const out = new Uint8Array(32);
+    const g = globalThis;
+    if (g.crypto && typeof g.crypto.getRandomValues === 'function') {
+        g.crypto.getRandomValues(out);
+        return out;
+    }
+    prngCounter++;
+    const seed = stringToUtf8Bytes(`${Date.now()}|${prngCounter}|${Math.random()}|${Math.random()}|${Math.random()}|${Math.random()}`);
+    return sha256(seed);
+}
+function generateEphemeralP256KeyPair() {
+    let privateKey = ZERO;
+    while (privateKey <= ZERO || privateKey >= P256_N) {
+        const candidate = bytesToBigInt(random32Bytes()) % (P256_N - ONE);
+        privateKey = candidate + ONE;
+    }
+    const pub = scalarMul(privateKey, P256_GX, P256_GY);
+    const rawPub = concatBytes(new Uint8Array([0x04]), bigIntTo32Bytes(pub.x), bigIntTo32Bytes(pub.y));
+    return {
+        privateKey,
+        clientPub: bytesToBase64Url(rawPub),
+    };
+}
+exports.generateEphemeralP256KeyPair = generateEphemeralP256KeyPair;
+function parseServerPublicKey(serverPubBytes) {
+    if (serverPubBytes.length !== UNCOMPRESSED_PUB_BYTES || serverPubBytes[0] !== 0x04) {
+        throw new Error('Invalid server P-256 public key format');
+    }
+    const x = bytesToBigInt(serverPubBytes.subarray(1, 33));
+    const y = bytesToBigInt(serverPubBytes.subarray(33, 65));
+    if (x >= P256_P || y >= P256_P) {
+        throw new Error('Server P-256 public key coordinate out of range');
+    }
+    const lhs = modP(y * y);
+    const rhs = modP(x * x * x + P256_A * x + P256_B);
+    if (lhs !== rhs) {
+        throw new Error('Server P-256 public key is not on curve');
+    }
+    return { x, y };
+}
 function xtime(a) {
     return ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
-}
-function gfMul(a, b) {
-    let res = 0;
-    let x = a;
-    let y = b;
-    for (let i = 0; i < 8; i++) {
-        if (y & 1)
-            res ^= x;
-        x = xtime(x);
-        y >>>= 1;
-    }
-    return res;
 }
 function expandAes256Key(key) {
     const rk = new Uint8Array(240);
@@ -1436,119 +1660,165 @@ function addRoundKey(state, rk, round) {
         state[i] = (state[i] ?? 0) ^ (rk[offset + i] ?? 0);
     }
 }
-function invSubBytes(state) {
+function subBytes(state) {
     for (let i = 0; i < 16; i++) {
-        state[i] = AES_INV_SBOX[state[i] ?? 0] ?? 0;
+        state[i] = AES_SBOX[state[i] ?? 0] ?? 0;
     }
 }
-function invShiftRows(state) {
-    let t = state[13] ?? 0;
-    state[13] = state[9] ?? 0;
-    state[9] = state[5] ?? 0;
-    state[5] = state[1] ?? 0;
-    state[1] = t;
+function shiftRows(state) {
+    let t = state[1] ?? 0;
+    state[1] = state[5] ?? 0;
+    state[5] = state[9] ?? 0;
+    state[9] = state[13] ?? 0;
+    state[13] = t;
     const t2a = state[2] ?? 0;
     const t2b = state[6] ?? 0;
     state[2] = state[10] ?? 0;
     state[6] = state[14] ?? 0;
     state[10] = t2a;
     state[14] = t2b;
-    t = state[3] ?? 0;
-    state[3] = state[7] ?? 0;
-    state[7] = state[11] ?? 0;
-    state[11] = state[15] ?? 0;
-    state[15] = t;
+    t = state[15] ?? 0;
+    state[15] = state[11] ?? 0;
+    state[11] = state[7] ?? 0;
+    state[7] = state[3] ?? 0;
+    state[3] = t;
 }
-function invMixColumns(state) {
+function mixColumns(state) {
     for (let c = 0; c < 4; c++) {
         const i = c * 4;
         const s0 = state[i] ?? 0;
         const s1 = state[i + 1] ?? 0;
         const s2 = state[i + 2] ?? 0;
         const s3 = state[i + 3] ?? 0;
-        state[i] = gfMul(s0, 14) ^ gfMul(s1, 11) ^ gfMul(s2, 13) ^ gfMul(s3, 9);
-        state[i + 1] = gfMul(s0, 9) ^ gfMul(s1, 14) ^ gfMul(s2, 11) ^ gfMul(s3, 13);
-        state[i + 2] = gfMul(s0, 13) ^ gfMul(s1, 9) ^ gfMul(s2, 14) ^ gfMul(s3, 11);
-        state[i + 3] = gfMul(s0, 11) ^ gfMul(s1, 13) ^ gfMul(s2, 9) ^ gfMul(s3, 14);
+        const x = s0 ^ s1 ^ s2 ^ s3;
+        state[i] = s0 ^ x ^ xtime(s0 ^ s1);
+        state[i + 1] = s1 ^ x ^ xtime(s1 ^ s2);
+        state[i + 2] = s2 ^ x ^ xtime(s2 ^ s3);
+        state[i + 3] = s3 ^ x ^ xtime(s3 ^ s0);
     }
 }
-function aes256CbcDecrypt(ciphertext, key, iv) {
-    if (ciphertext.length === 0 || ciphertext.length % 16 !== 0) {
-        throw new Error('Invalid AES ciphertext length');
+function aes256EncryptBlock(input, rk) {
+    const state = new Uint8Array(16);
+    state.set(input.subarray(0, 16));
+    addRoundKey(state, rk, 0);
+    for (let round = 1; round <= 13; round++) {
+        subBytes(state);
+        shiftRows(state);
+        mixColumns(state);
+        addRoundKey(state, rk, round);
+    }
+    subBytes(state);
+    shiftRows(state);
+    addRoundKey(state, rk, 14);
+    return state;
+}
+function ghashMul(x, y) {
+    const z = new Uint8Array(16);
+    const v = new Uint8Array(16);
+    v.set(y);
+    for (let i = 0; i < 128; i++) {
+        const xByte = x[i >>> 3] ?? 0;
+        if ((xByte >>> (7 - (i & 7))) & 1) {
+            for (let j = 0; j < 16; j++) {
+                z[j] = (z[j] ?? 0) ^ (v[j] ?? 0);
+            }
+        }
+        const lsb = (v[15] ?? 0) & 1;
+        for (let j = 15; j > 0; j--) {
+            v[j] = ((v[j] ?? 0) >>> 1) | (((v[j - 1] ?? 0) & 1) << 7);
+        }
+        v[0] = (v[0] ?? 0) >>> 1;
+        if (lsb) {
+            v[0] = (v[0] ?? 0) ^ 0xe1;
+        }
+    }
+    return z;
+}
+function ghashUpdate(state, h, data) {
+    const block = new Uint8Array(16);
+    for (let offset = 0; offset < data.length; offset += 16) {
+        block.fill(0);
+        const sliceLen = Math.min(16, data.length - offset);
+        for (let i = 0; i < sliceLen; i++) {
+            block[i] = data[offset + i] ?? 0;
+        }
+        for (let i = 0; i < 16; i++) {
+            state[i] = (state[i] ?? 0) ^ (block[i] ?? 0);
+        }
+        state.set(ghashMul(state, h));
+    }
+}
+function ghash(h, aad, ciphertext) {
+    const state = new Uint8Array(16);
+    ghashUpdate(state, h, aad);
+    ghashUpdate(state, h, ciphertext);
+    const lenBlock = new Uint8Array(16);
+    const lenView = new DataView(lenBlock.buffer);
+    const aadBits = aad.length * 8;
+    const ctBits = ciphertext.length * 8;
+    lenView.setUint32(0, Math.floor(aadBits / 0x100000000) >>> 0, false);
+    lenView.setUint32(4, aadBits >>> 0, false);
+    lenView.setUint32(8, Math.floor(ctBits / 0x100000000) >>> 0, false);
+    lenView.setUint32(12, ctBits >>> 0, false);
+    ghashUpdate(state, h, lenBlock);
+    return state;
+}
+function aes256GcmDecrypt(key, iv, aad, ciphertextWithTag) {
+    if (iv.length !== GCM_IV_BYTES || ciphertextWithTag.length < GCM_TAG_BYTES) {
+        throw new Error('Invalid AES-GCM input length');
     }
     const rk = expandAes256Key(key);
-    const out = new Uint8Array(ciphertext.length);
-    const state = new Uint8Array(16);
-    let prev = iv;
-    for (let offset = 0; offset < ciphertext.length; offset += 16) {
-        const block = ciphertext.subarray(offset, offset + 16);
-        state.set(block);
-        addRoundKey(state, rk, 14);
-        for (let round = 13; round >= 1; round--) {
-            invShiftRows(state);
-            invSubBytes(state);
-            addRoundKey(state, rk, round);
-            invMixColumns(state);
-        }
-        invShiftRows(state);
-        invSubBytes(state);
-        addRoundKey(state, rk, 0);
-        for (let i = 0; i < 16; i++) {
-            out[offset + i] = (state[i] ?? 0) ^ (prev[i] ?? 0);
-        }
-        prev = block;
+    const h = aes256EncryptBlock(new Uint8Array(16), rk);
+    const ctLen = ciphertextWithTag.length - GCM_TAG_BYTES;
+    const ciphertext = ciphertextWithTag.subarray(0, ctLen);
+    const tag = ciphertextWithTag.subarray(ctLen);
+    const j0 = new Uint8Array(16);
+    j0.set(iv, 0);
+    j0[15] = 1;
+    const s = ghash(h, aad, ciphertext);
+    const eJ0 = aes256EncryptBlock(j0, rk);
+    let diff = 0;
+    for (let i = 0; i < GCM_TAG_BYTES; i++) {
+        diff |= ((s[i] ?? 0) ^ (eJ0[i] ?? 0)) ^ (tag[i] ?? 0);
     }
-    const pad = out[out.length - 1] ?? 0;
-    if (pad < 1 || pad > 16) {
-        throw new Error('Invalid PKCS#7 padding');
+    if (diff !== 0) {
+        throw new Error('AES-GCM authentication tag mismatch');
     }
-    for (let i = out.length - pad; i < out.length; i++) {
-        if (out[i] !== pad) {
-            throw new Error('Invalid PKCS#7 padding');
+    const out = new Uint8Array(ctLen);
+    const counter = new Uint8Array(16);
+    counter.set(j0);
+    const ctrView = new DataView(counter.buffer);
+    for (let offset = 0; offset < ctLen; offset += 16) {
+        const nextVal = (ctrView.getUint32(12, false) + 1) >>> 0;
+        ctrView.setUint32(12, nextVal, false);
+        const keystream = aes256EncryptBlock(counter, rk);
+        const blockLen = Math.min(16, ctLen - offset);
+        for (let i = 0; i < blockLen; i++) {
+            out[offset + i] = (ciphertext[offset + i] ?? 0) ^ (keystream[i] ?? 0);
         }
     }
-    return out.subarray(0, out.length - pad);
+    return out;
 }
-exports.aes256CbcDecrypt = aes256CbcDecrypt;
-function concatBytes(...chunks) {
-    let total = 0;
-    for (const c of chunks)
-        total += c.length;
-    const res = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-        res.set(c, offset);
-        offset += c.length;
+function decryptChapterPayloadV1(payload, chapterId, keyPair) {
+    if (!payload.encrypted || payload.v !== 1) {
+        throw new Error('Unsupported encrypted chapter payload version');
     }
-    return res;
-}
-function decryptOpenSslAes(base64Data, passphrase) {
-    const raw = base64ToBytes(base64Data);
-    if (raw.length < 16) {
-        throw new Error('Encrypted payload too short');
+    const serverPubBytes = base64UrlToBytes(payload.serverPub);
+    const salt = base64UrlToBytes(payload.salt);
+    const iv = base64UrlToBytes(payload.iv);
+    const ciphertextWithTag = base64UrlToBytes(payload.data);
+    if (salt.length !== HKDF_SALT_BYTES || iv.length !== GCM_IV_BYTES || ciphertextWithTag.length < GCM_TAG_BYTES) {
+        throw new Error('Invalid encrypted chapter payload parameters');
     }
-    // Check OpenSSL "Salted__" header (8 bytes)
-    const prefix = 'Salted__';
-    for (let i = 0; i < 8; i++) {
-        if (raw[i] !== prefix.charCodeAt(i)) {
-            throw new Error('Missing OpenSSL Salted__ header');
-        }
-    }
-    const salt = raw.subarray(8, 16);
-    const ciphertext = raw.subarray(16);
-    const passBytes = new Uint8Array(passphrase.length);
-    for (let i = 0; i < passphrase.length; i++) {
-        passBytes[i] = passphrase.charCodeAt(i) & 0xff;
-    }
-    const d1 = md5(concatBytes(passBytes, salt));
-    const d2 = md5(concatBytes(d1, passBytes, salt));
-    const d3 = md5(concatBytes(d2, passBytes, salt));
-    const key = concatBytes(d1, d2);
-    const iv = d3;
-    const plainBytes = aes256CbcDecrypt(ciphertext, key, iv);
+    const serverPoint = parseServerPublicKey(serverPubBytes);
+    const sharedPoint = scalarMul(keyPair.privateKey, serverPoint.x, serverPoint.y);
+    const sharedSecret = bigIntTo32Bytes(sharedPoint.x);
+    const aad = stringToUtf8Bytes(`yuri-garden/chapter-pages/v1|${chapterId}|${keyPair.clientPub}|${payload.serverPub}`);
+    const aesKey = hkdfSha256(sharedSecret, salt, aad);
+    const plainBytes = aes256GcmDecrypt(aesKey, iv, aad, ciphertextWithTag);
     return utf8BytesToString(plainBytes);
 }
-exports.decryptOpenSslAes = decryptOpenSslAes;
+exports.decryptChapterPayloadV1 = decryptChapterPayloadV1;
 function decodeScrambleKey(rawKey) {
     const sliced = rawKey.slice(4);
     if (!/^H[1-9A-HJ-NP-Za-km-z]+$/.test(sliced)) {
