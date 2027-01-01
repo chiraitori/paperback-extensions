@@ -23,19 +23,21 @@ import {
 } from '@paperback/types'
 import {
     decodeScrambleKey,
-    decryptOpenSslAes,
+    decryptChapterPayloadV1,
+    EncryptedChapterPayloadV1,
+    generateEphemeralP256KeyPair,
     invertPermutation,
     splitStripHeights,
 } from './YuriGardenCrypto'
 
 const SITE_URL = 'https://yurigarden.moe'
-const API_URL = 'https://api.yurigarden.moe'
-const CDN_URL = 'https://cdn.yurigarden.moe/storage/v1/object/public/yuri-garden-store/'
+const API_URL = 'https://apis.yurigarden.moe'
+const CDN_URL = 'https://img.yurigarden.moe/yuri-garden/'
+const LEGACY_CDN_URL = 'https://cdn.yurigarden.moe/storage/v1/object/public/yuri-garden-store/'
 const APP_ORIGIN = 'https://yurigarden.com'
 const FIREBASE_API_KEY = 'AIzaSyCB2wwL5MiTQMxXboaIDYQLw97APor_B0U'
 const PAGE_LIMIT = 24
 const TOKEN_REFRESH_MARGIN_MS = 60 * 1000
-const MANGA_TOKEN_TTL_CAP_MS = 30 * 60 * 1000
 const DEFAULT_PROXY_URL = 'https://ctx.haimiya.tech'
 const DEFAULT_USER_AGENT =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -53,6 +55,12 @@ const STRIP_COUNT = 10
 const STRIP_GAP = 4
 const MAX_PENDING_SCRAMBLE_KEYS = 2000
 
+interface ApiEnvelope<T> {
+    statusCode?: number
+    message?: string
+    data?: T
+}
+
 interface SearchMetadata {
     page?: number
 }
@@ -61,6 +69,7 @@ interface ComicSummary {
     id: string | number
     title: string
     thumbnail?: string
+    image?: string
     r18?: boolean
     status?: string
     updatedAt?: number
@@ -98,6 +107,9 @@ interface ChapterItem {
     publishedAt?: number
     lastUpdated?: number
     team?: NamedEntity
+    config?: {
+        isLocked?: boolean
+    }
 }
 
 interface ChapterPageItem {
@@ -108,6 +120,10 @@ interface ChapterPageItem {
 
 interface ChapterPagesPayload {
     encrypted?: boolean
+    v?: number
+    serverPub?: string
+    salt?: string
+    iv?: string
     data?: string
     isLocked?: boolean
     pages?: ChapterPageItem[]
@@ -147,6 +163,22 @@ interface YuriAuthResponse {
     email?: string
     name?: string
     message?: string
+}
+
+const unwrapEnvelope = <T>(raw: unknown): T => {
+    if (raw && typeof raw === 'object' && 'data' in raw && ('statusCode' in raw || 'message' in raw)) {
+        return (raw as ApiEnvelope<T>).data as T
+    }
+    return raw as T
+}
+
+const isGifUrl = (url: string): boolean => /\.gif(?:$|[?#])/i.test(url)
+
+const toProxyCdnUrl = (cdnUrl: string, proxyUrl: string): string => {
+    if (cdnUrl.startsWith(CDN_URL) && proxyUrl.replace(/\/+$/, '') === DEFAULT_PROXY_URL) {
+        return `${LEGACY_CDN_URL}${cdnUrl.slice(CDN_URL.length)}`
+    }
+    return cdnUrl
 }
 
 const resolveMediaUrl = (path?: string): string => {
@@ -255,7 +287,7 @@ const descrambleWithPBCanvas = (rawData: RawData, rawKey: string): RawData | und
 }
 
 export const YuriGardenInfo: SourceInfo = {
-    version: '1.0.2',
+    version: '1.0.3',
     name: 'YuriGarden',
     icon: 'icon.png',
     author: 'chiraitori',
@@ -316,6 +348,7 @@ export class YuriGardenInterceptor implements SourceInterceptor {
         const isYuriDomain =
             request.url.startsWith(SITE_URL) ||
             request.url.startsWith(API_URL) ||
+            request.url.startsWith('https://img.yurigarden.moe') ||
             request.url.startsWith('https://cdn.yurigarden.moe')
 
         if (isYuriDomain) {
@@ -338,7 +371,7 @@ export class YuriGardenInterceptor implements SourceInterceptor {
         const parsed = extractAndStripYgKey(rawUrl)
         const scrambleKey = parsed.key ?? this.pendingKeys.get(parsed.cleanUrl)
 
-        if (!scrambleKey || response.status >= 400 || !response.rawData) {
+        if (!scrambleKey || isGifUrl(parsed.cleanUrl) || response.status >= 400 || !response.rawData) {
             return response
         }
 
@@ -358,8 +391,9 @@ export class YuriGardenInterceptor implements SourceInterceptor {
             try {
                 const proxyUrl = await this.deps.getProxyUrl()
                 if (proxyUrl) {
+                    const proxyTarget = toProxyCdnUrl(parsed.cleanUrl, proxyUrl)
                     const fallbackReq = App.createRequest({
-                        url: `${proxyUrl}/unscramble?url=${encodeURIComponent(parsed.cleanUrl)}&key=${encodeURIComponent(scrambleKey)}`,
+                        url: `${proxyUrl}/unscramble?url=${encodeURIComponent(proxyTarget)}&key=${encodeURIComponent(scrambleKey)}`,
                         method: 'GET',
                     })
                     const fallbackRes = await this.deps.fallbackRequestManager.schedule(fallbackReq, 1)
@@ -392,11 +426,6 @@ export class YuriGarden extends Source {
             fallbackRequestManager: this.fallbackRequestManager,
         }),
     })
-
-    private mangaTokenCache?: {
-        token: string
-        expiresAtMs: number
-    }
 
     override getMangaShareUrl(mangaId: string): string {
         return `${SITE_URL}/comic/${mangaId}`
@@ -455,9 +484,11 @@ export class YuriGarden extends Source {
         })
 
         const response = await this.requestManager.schedule(request, 1)
-        const parsed = JSON.parse(response.data ?? '{}') as YuriAuthResponse
-        if (!parsed.accessToken) {
-            throw new Error(parsed.message ?? 'Failed to exchange YuriGarden access token')
+        const rawJson = JSON.parse(response.data ?? '{}') as ApiEnvelope<YuriAuthResponse> | YuriAuthResponse
+        const parsed = unwrapEnvelope<YuriAuthResponse>(rawJson)
+        if (!parsed?.accessToken) {
+            const errMsg = (rawJson as ApiEnvelope<YuriAuthResponse>).message ?? parsed?.message
+            throw new Error(errMsg ?? 'Failed to exchange YuriGarden access token')
         }
 
         const expiresAt = Date.now() + Math.max(expiresInSec, 60) * 1000
@@ -596,45 +627,14 @@ export class YuriGarden extends Source {
             throw new Error(`YuriGarden API error (${response.status}) on ${path}`)
         }
 
-        return JSON.parse(response.data ?? '{}') as T
-    }
-
-    private async getMangaToken(comicId: string, chapterId: string, forceRefresh = false): Promise<string> {
-        if (!forceRefresh && this.mangaTokenCache && Date.now() < this.mangaTokenCache.expiresAtMs - TOKEN_REFRESH_MARGIN_MS) {
-            return this.mangaTokenCache.token
-        }
-
-        const request = App.createRequest({
-            url: `${SITE_URL}/comic/${comicId}/${chapterId}`,
-            method: 'GET',
-        })
-        const response = await this.requestManager.schedule(request, 1)
-        const html = response.data ?? ''
-
-        const match = /mangaToken\s*:(?:\s*\$R\[\d+\]\s*=)?\s*\{[^}]*token\s*:\s*["']([^"']+)["'](?:[^}]*expiresAt\s*:\s*["']([^"']+)["'])?/i.exec(html)
-        const token = match?.[1]
-        if (!token) {
-            throw new Error('Failed to extract chapter decryption token from YuriGarden')
-        }
-
-        const parsedExpiry = match?.[2] ? Date.parse(match[2]) : NaN
-        const defaultExpiry = Date.now() + 10 * 60 * 1000
-        const expiresAtMs = !isNaN(parsedExpiry) && parsedExpiry > Date.now()
-            ? Math.min(parsedExpiry, Date.now() + MANGA_TOKEN_TTL_CAP_MS)
-            : defaultExpiry
-
-        this.mangaTokenCache = {
-            token,
-            expiresAtMs,
-        }
-        return token
+        return unwrapEnvelope<T>(JSON.parse(response.data ?? '{}'))
     }
 
     private mapComicSummary(comic: ComicSummary): PartialSourceManga {
         return App.createPartialSourceManga({
             mangaId: String(comic.id),
             title: comic.title,
-            image: resolveMediaUrl(comic.thumbnail),
+            image: resolveMediaUrl(comic.thumbnail ?? comic.image),
             subtitle: comic.r18 ? '18+' : undefined,
         })
     }
@@ -806,11 +806,11 @@ export class YuriGarden extends Source {
 
     override async getSearchTags(): Promise<TagSection[]> {
         const request = App.createRequest({
-            url: `${API_URL}/resources/systems_vi.json`,
+            url: `${API_URL}/api/system/config?lang=vi`,
             method: 'GET',
         })
         const response = await this.requestManager.schedule(request, 1)
-        const data = JSON.parse(response.data ?? '{}') as SystemsResponse
+        const data = unwrapEnvelope<SystemsResponse>(JSON.parse(response.data ?? '{}'))
 
         const tags: Tag[] = Object.values(data.genres ?? {})
             .map((genre) => App.createTag({
@@ -925,47 +925,35 @@ export class YuriGarden extends Source {
         })
     }
 
-    private decryptChapterPayload(payload: ChapterPagesPayload, mangaToken: string): ChapterPagesPayload | null {
-        if (!payload.encrypted) {
-            return payload
-        }
-        if (typeof payload.data !== 'string' || !payload.data) {
-            return null
-        }
-        try {
-            const jsonText = decryptOpenSslAes(payload.data, mangaToken)
-            return JSON.parse(jsonText) as ChapterPagesPayload
-        } catch {
-            return null
-        }
-    }
-
     override async getChapterDetails(mangaId: string, chapterId: string): Promise<ChapterDetails> {
-        const rawPayload = await this.apiGet<ChapterPagesPayload>(`/api/chapters/pages/${chapterId}`)
-        let resolved: ChapterPagesPayload | null = null
+        const keyPair = generateEphemeralP256KeyPair()
+        const rawPayload = await this.apiGet<ChapterPagesPayload>(
+            `/api/chapters/pages/${chapterId}`,
+            { 'x-client-pub': keyPair.clientPub },
+        )
 
+        let resolved: ChapterPagesPayload
         if (!rawPayload.encrypted) {
             resolved = rawPayload
+        } else if (
+            rawPayload.v === 1 &&
+            typeof rawPayload.serverPub === 'string' &&
+            typeof rawPayload.salt === 'string' &&
+            typeof rawPayload.iv === 'string' &&
+            typeof rawPayload.data === 'string'
+        ) {
+            const encryptedPayload: EncryptedChapterPayloadV1 = {
+                encrypted: true,
+                v: 1,
+                serverPub: rawPayload.serverPub,
+                salt: rawPayload.salt,
+                iv: rawPayload.iv,
+                data: rawPayload.data,
+            }
+            const jsonText = decryptChapterPayloadV1(encryptedPayload, chapterId, keyPair)
+            resolved = JSON.parse(jsonText) as ChapterPagesPayload
         } else {
-            let mangaToken = await this.getMangaToken(mangaId, chapterId, false)
-            resolved = this.decryptChapterPayload(rawPayload, mangaToken)
-
-            if (!resolved) {
-                const fallbackPayload = await this.apiGet<ChapterPagesPayload>(
-                    `/api/chapters/pages/${chapterId}`,
-                    { 'x-chapter-key-fallback': 'previous' },
-                )
-                resolved = this.decryptChapterPayload(fallbackPayload, mangaToken)
-            }
-
-            if (!resolved) {
-                mangaToken = await this.getMangaToken(mangaId, chapterId, true)
-                resolved = this.decryptChapterPayload(rawPayload, mangaToken)
-            }
-        }
-
-        if (!resolved) {
-            throw new Error('Failed to decrypt YuriGarden chapter pages')
+            throw new Error('Unsupported encrypted YuriGarden chapter payload')
         }
 
         if (resolved.isLocked && (!resolved.pages || resolved.pages.length === 0)) {
@@ -983,13 +971,14 @@ export class YuriGarden extends Source {
                 continue
             }
 
-            if (page.key) {
+            if (page.key && !isGifUrl(cdnUrl)) {
                 // Validate key early so malformed keys fail fast
                 decodeScrambleKey(page.key)
                 if (useOnDevice) {
                     pages.push(appendQueryParam(cdnUrl, 'yg_key', page.key))
                 } else if (proxyUrl) {
-                    pages.push(`${proxyUrl}/unscramble?url=${encodeURIComponent(cdnUrl)}&key=${encodeURIComponent(page.key)}`)
+                    const proxyTarget = toProxyCdnUrl(cdnUrl, proxyUrl)
+                    pages.push(`${proxyUrl}/unscramble?url=${encodeURIComponent(proxyTarget)}&key=${encodeURIComponent(page.key)}`)
                 } else {
                     pages.push(cdnUrl)
                 }
